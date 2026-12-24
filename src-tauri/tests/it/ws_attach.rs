@@ -3,21 +3,24 @@
 //! Mounts the real router via `web::router::build_router`, drives the
 //! `axum-test` HTTP transport (required for WS upgrade), and exercises the
 //! attach handshake end-to-end: auth, cold snapshot, live event delivery,
-//! re-attach replay, and the ConnectionGone detach reason. Phase 4 in the
-//! test rollout plan.
+//! re-attach replay, and the ConnectionGone detach reason; and the delivery
+//! of the transcript's events beside it. Phase 4 in the test rollout plan.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum_test::TestServer;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use codeg_lib::acp::types::{AcpEvent, EventEnvelope};
+use codeg_lib::acp::emit::emit_with_state;
+use codeg_lib::acp::types::AcpEvent;
 use codeg_lib::app_state::AppState;
 use codeg_lib::db::test_helpers::fresh_in_memory_db;
+use codeg_lib::driver::shell::AGENT_EVENT_CHANNEL;
 use codeg_lib::models::agent::AgentType;
-use codeg_lib::acp::emit::emit_with_state;
+use codeg_lib::web::event_bridge::emit_event;
 use codeg_lib::web::router::build_router;
 use codeg_lib::web::shutdown::ShutdownSignal;
+use codeg_protocol::agent::{AgentEvent, EventEnvelope, ItemId, TextChannel};
 use serde_json::{json, Value};
 
 const SEC_WEBSOCKET_PROTOCOL: &str = "sec-websocket-protocol";
@@ -57,6 +60,21 @@ async fn build_ws_server() -> (
 fn ws_auth_protocol(token: &str) -> String {
     let encoded = URL_SAFE_NO_PAD.encode(token);
     format!("codeg-events, codeg-token.{encoded}")
+}
+
+/// Reply text: a client has it from the transcript (`agent://event`), so the
+/// attach stream neither carries it nor counts it.
+fn words(text: &str) -> AcpEvent {
+    AcpEvent::ContentDelta {
+        text: text.into(),
+        parent_tool_use_id: None,
+        message_id: None,
+    }
+}
+
+/// Connection state, which the attach stream does carry.
+fn usage(used: u64) -> AcpEvent {
+    AcpEvent::UsageUpdate { used, size: 1000 }
 }
 
 /// Receive the next text frame, with a hard timeout so a missing frame fails
@@ -179,37 +197,67 @@ async fn ws_cold_attach_receives_snapshot_then_live_events() {
     assert_eq!(snapshot["connection_id"], conn_id);
     assert_eq!(snapshot["event_seq"], 0, "fresh state has seq 0");
 
-    // Drive a real event through the same path production uses. This
-    // increments event_seq under the SessionState write lock, pushes to
-    // the recent_events buffer, and broadcasts to the per-connection
-    // broadcaster — which the WS attach forwarder reads from.
+    // Drive real events through the same path production uses. This
+    // numbers them under the SessionState write lock, pushes what clients
+    // get to the recent_events buffer, and broadcasts it to the
+    // per-connection broadcaster — which the WS attach forwarder reads from.
     let state_arc = state
         .connection_manager
         .get_state(conn_id)
         .await
         .expect("registered connection");
-    emit_with_state(
-        &state_arc,
-        &state.emitter,
-        AcpEvent::ContentDelta {
-            text: "hello-world".into(),
-            parent_tool_use_id: None,
-        },
-    )
-    .await;
+    emit_with_state(&state_arc, &state.emitter, words("hello-world")).await;
+    emit_with_state(&state_arc, &state.emitter, usage(42)).await;
 
     let live = next_json(&mut ws).await;
     assert_eq!(live["type"], "event");
     assert_eq!(live["subscription_id"], "sub-cold");
     let envelope = &live["envelope"];
     assert_eq!(envelope["connection_id"], conn_id);
-    assert_eq!(envelope["seq"], 1, "first event has seq 1");
-    assert_eq!(envelope["type"], "content_delta");
-    assert_eq!(envelope["text"], "hello-world");
+    assert_eq!(envelope["seq"], 1, "the words before it leave no gap");
+    assert_eq!(envelope["type"], "usage_update");
+    assert_eq!(envelope["used"], 42);
 }
 
 // ───────────────────────────────────────────────────────────────────────────
-// 5. Hot attach with a cursor older than the head returns a replay frame
+// 5. The transcript's events reach the same socket on their own channel.
+// ───────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn ws_carries_the_transcripts_events() {
+    let (server, state, _d, _s) = build_ws_server().await;
+    let mut ws = server
+        .get_websocket("/ws/events")
+        .add_header(SEC_WEBSOCKET_PROTOCOL, ws_auth_protocol(TEST_TOKEN))
+        .await
+        .into_websocket()
+        .await;
+    let _ready = next_json(&mut ws).await;
+
+    // As a connection's shell sends what it publishes.
+    let envelope = EventEnvelope {
+        seq: 7,
+        connection_id: "test-conn-1".into(),
+        event: AgentEvent::ItemAppendText {
+            item_id: ItemId::new("reply"),
+            channel: TextChannel::Text,
+            from: 0,
+            text: "hello-world".into(),
+        },
+    };
+    emit_event(&state.emitter, AGENT_EVENT_CHANNEL, &envelope);
+
+    let frame = next_json(&mut ws).await;
+    assert_eq!(frame["channel"], "agent://event");
+    let payload = &frame["payload"];
+    assert_eq!(payload["seq"], 7);
+    assert_eq!(payload["connection_id"], "test-conn-1");
+    assert_eq!(payload["type"], "item.append_text");
+    assert_eq!(payload["text"], "hello-world");
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// 6. Hot attach with a cursor older than the head returns a replay frame
 //    containing the events the client missed.
 // ───────────────────────────────────────────────────────────────────────────
 
@@ -223,23 +271,17 @@ async fn ws_hot_attach_with_cursor_receives_replay() {
         .insert_test_connection(conn_id, AgentType::ClaudeCode, None, state.emitter.clone())
         .await;
 
-    // Emit three events BEFORE the WS even connects. The recent_events
-    // ring buffer should hold all three (well under capacity).
+    // Emit three events a client gets, and words between them, BEFORE the
+    // WS even connects. The recent_events ring buffer should hold all three
+    // (well under capacity).
     let state_arc = state
         .connection_manager
         .get_state(conn_id)
         .await
         .expect("conn");
-    for i in 0..3 {
-        emit_with_state(
-            &state_arc,
-            &state.emitter,
-            AcpEvent::ContentDelta {
-                text: format!("delta-{i}"),
-                parent_tool_use_id: None,
-            },
-        )
-        .await;
+    for used in 1..=3 {
+        emit_with_state(&state_arc, &state.emitter, usage(used)).await;
+        emit_with_state(&state_arc, &state.emitter, words("more")).await;
     }
 
     let mut ws = server
@@ -270,26 +312,10 @@ async fn ws_hot_attach_with_cursor_receives_replay() {
         "expected 2 missed events, got {:?}",
         events
     );
-    assert_eq!(events[0]["seq"], 2);
-    assert_eq!(events[1]["seq"], 3);
+    for (event, seq) in events.iter().zip([2, 3]) {
+        assert_eq!(event["type"], "usage_update");
+        assert_eq!(event["seq"], seq);
+        assert_eq!(event["used"], seq, "the event the client missed");
+    }
     assert_eq!(frame["high_water_seq"], 3);
-}
-
-// ───────────────────────────────────────────────────────────────────────────
-// Compile-time sanity: the types we serialize against actually exist and
-// the AcpEvent variant we use serializes the way we asserted.
-// ───────────────────────────────────────────────────────────────────────────
-
-#[test]
-fn content_delta_envelope_serializes_to_expected_shape() {
-    let env = EventEnvelope {
-        seq: 7,
-        connection_id: "c".into(),
-        payload: AcpEvent::ContentDelta { text: "x".into(), parent_tool_use_id: None },
-    };
-    let v = serde_json::to_value(&env).unwrap();
-    assert_eq!(v["seq"], 7);
-    assert_eq!(v["connection_id"], "c");
-    assert_eq!(v["type"], "content_delta");
-    assert_eq!(v["text"], "x");
 }
